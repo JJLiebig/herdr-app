@@ -42,8 +42,10 @@ export default class Ask extends View {
     this.agents = this.agent ? [this.agent] : [];
     this.input = InputState.new({ placeholder: "Change anything…" });
     this.input.on("submit", (_e, cx) => this.send(cx));
-    this.input.focus();
-    cx.timer.after(600, () => this.input.focus());
+    if (!props()?._preserveTerminalFocus) {
+      this.input.focus();
+      cx.timer.after(600, () => this.input.focus());
+    }
     this.handle = cx.focus_handle();
     cx.spawn(async (cx) => {
       try {

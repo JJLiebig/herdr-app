@@ -239,8 +239,10 @@ export default class Palette extends View {
     this.input = InputState.new({ placeholder: "Type a command…" });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); this.at = 0; cx.notify(); });
     this.input.on("submit", () => this.go(this.rows()[this.at]?.e));
-    this.input.focus();
-    cx.timer.after(600, () => this.input.focus());
+    if (!props()?._preserveTerminalFocus) {
+      this.input.focus();
+      cx.timer.after(600, () => this.input.focus());
+    }
     this.at = 0;
     // How far the list is scrolled, px.
     this.scroll = 0;

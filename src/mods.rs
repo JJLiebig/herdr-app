@@ -437,7 +437,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
 pub enum Request {
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
-    CloseOverlay { id: String },
+    CloseOverlay { id: String, owner: Option<u64> },
     /// The OS window's title; `None` restores the default.
     SetWindowTitle(Option<String>),
     /// The app icon's badge (the Dock on macOS); `None` clears it.
@@ -1335,9 +1335,14 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             request(Request::OpenOverlay { id: id.clone(), spec });
             Ok(id.into())
         })
-        .function("closeOverlay", |a| {
-            request(Request::CloseOverlay { id: a.string(0)?.to_owned() });
-            Ok(HostValue::Null)
+        .function("closeOverlay", {
+            let own_overlay = props.get("overlay").and_then(Value::as_str).map(str::to_owned);
+            move |a| {
+                let id = a.string(0)?.to_owned();
+                let owner = (own_overlay.as_deref() == Some(id.as_str())).then_some(copy);
+                request(Request::CloseOverlay { id, owner });
+                Ok(HostValue::Null)
+            }
         })
         .function("notify", |a| {
             let id = new_overlay_id();
@@ -1445,13 +1450,13 @@ pub fn install_policy() -> async_channel::Receiver<Request> {
 /// view a copy of the default, so each copy needs a fresh policy for its host
 /// module. Persistent storage is shared by path.
 /// Readies the next load of `inst`; returns the copy's number (for commands).
-pub fn prepare_load(inst: &Instance) -> u64 {
-    let (copy, policy) = mod_policy(inst);
+pub fn prepare_load(inst: &Instance, preserve_terminal_focus: bool) -> u64 {
+    let (copy, policy) = mod_policy(inst, preserve_terminal_focus);
     gpui_shell::policy::set_default(policy);
     copy
 }
 
-fn mod_policy(inst: &Instance) -> (u64, gpui_shell::policy::Policy) {
+fn mod_policy(inst: &Instance, preserve_terminal_focus: bool) -> (u64, gpui_shell::policy::Policy) {
     let copy = COPY_SEQ.with(|s| {
         s.set(s.get() + 1);
         s.get()
@@ -1466,12 +1471,17 @@ fn mod_policy(inst: &Instance) -> (u64, gpui_shell::policy::Policy) {
         inst.props.to_string().hash(&mut h);
         format!("store-{:016x}.json", h.finish())
     };
+    // The remount hint is transient, so it does not change application identity or storage.
+    let mut module_instance = inst.clone();
+    if preserve_terminal_focus {
+        module_instance.props["_preserveTerminalFocus"] = json!(true);
+    }
     let policy = gpui_shell::policy::Policy::new()
         .with_application(inst.key())
         // The shipped palette reads manifests even when the app home is outside the login home.
         .with_capabilities(capabilities_at(home(), app_dir(), inst.name == "frame-palette"))
         .with_shared_storage_path(dir.join(file))
-        .with_host_module(module(inst.clone(), copy))
+        .with_host_module(module(module_instance, copy))
         .expect("herdr module is valid");
     (copy, policy)
 }
@@ -1484,7 +1494,7 @@ pub fn handle_link(
     cx: &mut App,
 ) -> impl std::future::Future<Output = anyhow::Result<String>> + use<> {
     use std::{future::{Future, poll_fn}, pin::pin, task::Poll};
-    let (_, policy) = mod_policy(&Instance { name: name.to_owned(), props: Value::Null });
+    let (_, policy) = mod_policy(&Instance { name: name.to_owned(), props: Value::Null }, false);
     let call = gpui_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx);
     let timeout = cx.background_executor().timer(Duration::from_secs(30));
     async move {

@@ -20,6 +20,10 @@ prints the built-in command list even without an open window. Do not launch bare
 signal or restart the person's app or core. A window closing does not kill
 its terminals.
 
+`status` reports `mod_vm_memory_share` as a fraction of the window's mod heap
+limit, or `null` if there is no mod VM. Herdr can restart the mods near the
+limit once the mod input loses focus. Terminals and layout stay open.
+
 `app.check_updates` checks for newer releases. Settings reports "Up to date"
 only after a successful check; on failure, check the connection and retry.
 Package-managed cores are checked but updated through their package manager.

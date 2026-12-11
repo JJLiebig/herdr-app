@@ -43,10 +43,11 @@ export default class Welcome extends View {
     this.copied = null;
     this.appearance = null;
     this.handle = cx.focus_handle();
-    this.handle.focus();
-    // It opens while the window is still starting, which takes the keyboard
-    // back for its first pane: take it again once that's done.
-    cx.timer.after(600, () => this.handle.focus());
+    if (!props()?._preserveTerminalFocus) {
+      this.handle.focus();
+      // It opens while the window is still starting and can briefly lose focus.
+      cx.timer.after(600, () => this.handle.focus());
+    }
     cx.spawn(async (cx) => {
       try {
         this.appearance = JSON.parse((await readTextFile(`${appHome()}/settings.json`)) ?? "{}").appearance ?? null;

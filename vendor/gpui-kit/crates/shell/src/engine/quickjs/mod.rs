@@ -2165,6 +2165,11 @@ impl ShellRuntime {
         used / sandbox::memory_limit_bytes() as f64
     }
 
+    /// HERDR: whether replacing this VM would interrupt a focused mod input.
+    pub fn has_focused_input(&self, window: &Window, cx: &App) -> bool {
+        self.entities().has_focused_input(window, cx)
+    }
+
     pub(crate) fn global(cx: &App) -> Option<Rc<Self>> {
         cx.try_global::<RuntimeGlobal>()
             .and_then(|global| global.0.upgrade())

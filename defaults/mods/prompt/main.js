@@ -13,8 +13,10 @@ export default class Prompt extends View {
     this.inputFocused = true;
     this.input.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
-    this.input.focus();
-    cx.timer.after(600, () => this.input.focus());
+    if (!props()?._preserveTerminalFocus) {
+      this.input.focus();
+      cx.timer.after(600, () => this.input.focus());
+    }
     this.handle = cx.focus_handle();
   }
 

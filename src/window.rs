@@ -7,6 +7,7 @@
 use crate::hc::Core;
 mod ask;
 mod floats;
+mod mod_pressure;
 mod movable;
 mod pane_drag;
 mod pane_size;
@@ -302,8 +303,7 @@ struct PendingTerminalChange {
 /// The slot of a terminal shown in a pane in place of its own (`<pane>#swap`).
 const SWAP: &str = "#swap";
 
-/// The share of the script VM's heap ceiling past which a mod edit starts a
-/// new VM instead of reloading into the old one (`files_changed`).
+/// Start a fresh script VM before this share of its heap becomes exhaustion.
 const RESTART_MODS_AT: f64 = 0.75;
 
 /// QuickJS reports allocation failures both as exceptions and as host errors.
@@ -385,6 +385,7 @@ pub struct AppWindow {
     core: Arc<Core>,
     runtime: Option<Rc<ShellRuntime>>,
     restarting_mods: bool,
+    pressure_recovery_armed: bool,
     load_recovery: Option<Instant>,
     failed_loads: HashSet<String>,
     mod_stamps: RefCell<HashMap<String, crate::files::ModStamp>>,
@@ -528,6 +529,7 @@ impl AppWindow {
             core,
             runtime,
             restarting_mods: false,
+            pressure_recovery_armed: true,
             load_recovery: None,
             failed_loads: HashSet::new(),
             mod_stamps: RefCell::new(HashMap::new()),
@@ -1625,7 +1627,7 @@ impl AppWindow {
         let want: HashMap<String, Instance> = mods_visible.into_iter().collect();
         for (slot, inst) in want {
             if !self.copies.contains_key(&slot) {
-                let copy = self.load(inst, window, cx);
+                let copy = self.load(inst, false, window, cx);
                 if slot.starts_with("float:")
                     && let Some(root) = &copy.root
                 {
@@ -1854,14 +1856,14 @@ impl AppWindow {
         self.folders.get(name).filter(|folder| folder.has_view)
     }
 
-    fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
+    fn load(&self, inst: Instance, preserve_terminal_focus: bool, window: &mut Window, cx: &mut Context<Self>) -> Copy {
         let mut copy = Copy { inst, id: 0, root: None, source: None, _watch: None, error: None };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.view_mod(&copy.inst.name)) else {
             copy.error = Some(format!("no mod folder ~/.config/herdr-app/mods/{}", copy.inst.name));
             return copy;
         };
         copy.source = folder.dir.canonicalize().ok();
-        copy.id = mods::prepare_load(&copy.inst);
+        copy.id = mods::prepare_load(&copy.inst, preserve_terminal_focus);
         self.mod_stamps.borrow_mut().entry(copy.inst.name.clone()).or_insert_with(|| crate::files::mod_stamp(&folder.dir));
         match runtime.try_load(&folder.dir, window, cx) {
             Ok(root) => {
@@ -4054,7 +4056,7 @@ impl AppWindow {
             focus.focus(window, cx);
         }
         if layout.is_none() {
-            let copy = self.load(Instance { name, props }, window, cx);
+            let copy = self.load(Instance { name, props }, false, window, cx);
             // Popups (menus) are as tall as what's in them; `height` is the most.
             if fit
                 && let Some(root) = &copy.root
@@ -4193,7 +4195,15 @@ impl AppWindow {
         match req {
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
-            Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
+            Request::CloseOverlay { id, owner } => {
+                // A close hook can queue dismissal after its replacement mounted in the same slot.
+                let replaced = owner.is_some_and(|owner| {
+                    self.copies.get(&format!("overlay:{id}")).is_some_and(|copy| copy.id != owner)
+                });
+                if !replaced {
+                    self.close_overlay(&id, window, cx);
+                }
+            }
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
             Request::Refresh => self.refresh_mods(cx),
@@ -4244,6 +4254,7 @@ impl AppWindow {
                     Some(_) => Some("layout".to_owned()),
                     None => self.copies.get(&o.slot).map(|c| c.inst.name.clone()),
                 }).collect::<Vec<_>>(),
+                "mod_vm_memory_share": self.runtime.as_ref().map(|runtime| runtime.memory_share()),
                 "errors": errors,
             });
         }
@@ -4347,6 +4358,7 @@ impl AppWindow {
             self.system_dark = dark;
             self.apply_look(window, cx);
         }
+        self.poll_mod_pressure(window, cx);
     }
 
     /// Files people or agents edited: apply what they change.
@@ -4453,6 +4465,12 @@ impl AppWindow {
             }
         };
         tracing::warn!("mod memory was nearly used up; restarting this window's mods");
+        // A replacement may need to render before anything but its terminal can
+        // take focus. Keep the existing terminal or its native search field focused.
+        let terminal_focus = window.focused(cx).filter(|_| {
+            self.terms.values().any(|term| term.view.read(cx).owns_keyboard_focus(window, cx))
+        });
+        self.pressure_recovery_armed = false;
         if let Some(events) = &self.file_events {
             fresh.set_source_revision_provider(events.revision_provider());
         }
@@ -4476,12 +4494,14 @@ impl AppWindow {
         self.runtime = Some(fresh);
         // A failure in the fresh VM gets reported, not retried forever.
         self.restarting_mods = true;
-        // The frame takes the keyboard first, as when it opened.
-        if let Some(focus) = self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.focus.clone()) {
+        // When the focused view goes away, the frame takes the keyboard first.
+        if terminal_focus.is_none()
+            && let Some(focus) = self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.focus.clone())
+        {
             focus.focus(window, cx);
         }
         for (slot, inst, fit) in reopen {
-            let copy = self.load(inst, window, cx);
+            let copy = self.load(inst, terminal_focus.is_some(), window, cx);
             if fit
                 && let Some(root) = &copy.root
             {
@@ -4490,6 +4510,9 @@ impl AppWindow {
             self.copies.insert(slot, copy);
         }
         self.sync(window, cx);
+        if let Some(focus) = terminal_focus {
+            focus.focus(window, cx);
+        }
         self.restarting_mods = false;
         if self.copies.values().any(|c| c.error.is_some()) {
             self.load_recovery = Some(Instant::now());
@@ -6487,6 +6510,104 @@ mod tests {
         assert!(view.update(cx, |this, _| this.runtime.as_ref().unwrap().memory_share()) < super::RESTART_MODS_AT);
         assert_eq!(edit_heavy(&view, 1, 140, cx), (1, vec![]));
         assert!(first.upgrade().is_none(), "the exhausted VM is freed");
+    }
+
+    #[test]
+    fn running_mods_recover_from_pressure_without_interrupting_input() {
+        in_own_process("running_mod_pressure");
+    }
+
+    #[gpui::test]
+    fn running_mod_pressure(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        use std::{rc::Rc, time::{Duration, Instant}};
+        if !running_alone("running_mod_pressure") {
+            return;
+        }
+        cx.update(gpui_base::init);
+        let probe = r#"import { View } from "gpui-kit";
+import { Input, InputState } from "gpui-base";
+import { shared, setShared } from "herdr";
+export default class Probe extends View {
+  init(_props, cx) {
+    this.input = InputState.new();
+    this.input.on("change", () => setShared("probe.input", this.input.value()));
+    if (!shared("probe.filled")) cx.timer.after(1, () => this.input.focus());
+    cx.timer.after(100, () => {
+      this.held = Array.from({ length: 200 }, (_, i) => String(i).padEnd(1 << 20, "x"));
+      setShared("probe.filled", true);
+    });
+  }
+  render() { return Input.new(this.input); }
+}
+"#;
+        let (view, cx) = open_window(cx, "pressure", probe, json!({
+            "id": "probe", "type": "block", "content": { "mod": "pressure" }
+        }));
+        cx.run_until_parked();
+        let first = view.update(cx, |this, _| Rc::downgrade(this.runtime.as_ref().unwrap()));
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("x");
+        assert_eq!(crate::mods::shared("probe.input"), Some(json!("x")));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        let sample = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.update(cx, |this, cx| {
+                this.polls = 9;
+                this.poll(window, cx);
+            }));
+            cx.run_until_parked();
+        };
+        sample(cx);
+        let terminal_focus = cx.update(|window, cx| view.update(cx, |this, cx| {
+            let status = this.control(json!({"status": true}), window, cx);
+            assert!(status["mod_vm_memory_share"].as_f64().unwrap() >= super::RESTART_MODS_AT);
+            assert!(Rc::ptr_eq(&first.upgrade().unwrap(), this.runtime.as_ref().unwrap()));
+            this.open_overlay("release-notes".into(), json!({
+                "kind": "window", "mod": "frame-whatsnew", "width": 500, "height": 400
+            }), window, cx);
+            this.live.insert("t1".into(), json!({"address": "t1"}));
+            for (command, args) in [
+                ("app.help", json!({})), ("app.palette", json!({})), ("terminal.peek", json!({"terminal": "t1"}))
+            ] {
+                let result = this.control(json!({"do": command, "args": args}), window, cx);
+                assert!(result["error"].is_null(), "{result}");
+            }
+            assert!(!this.runtime.as_ref().unwrap().has_focused_input(window, cx));
+            let term = this.terms.values().find(|term| term.address == "t1").unwrap();
+            assert!(term.focus.is_focused(window));
+            term.focus.clone()
+        }));
+        sample(cx);
+        let fresh = view.update(cx, |this, _| {
+            assert_eq!(this.layout_name, "test");
+            assert!(this.copies.values().any(|copy| copy.inst.name == "pressure" && copy.root.is_some()));
+            assert!(this.copies["overlay:release-notes"].root.is_some());
+            assert!(this.copies["overlay:help"].root.is_some());
+            assert!(this.copies["overlay:palette"].root.is_some());
+            let fresh = Rc::downgrade(this.runtime.as_ref().unwrap());
+            assert!(!first.ptr_eq(&fresh), "the VM is replaced without a file edit");
+            fresh
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(terminal_focus.is_focused(window), "the terminal keeps the keyboard");
+        });
+        cx.run_until_parked();
+        assert!(first.upgrade().is_none(), "the old VM is freed after repaint");
+
+        cx.executor().advance_clock(Duration::from_millis(700));
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            assert!(terminal_focus.is_focused(window), "remount timers leave the terminal focused");
+        });
+        view.update(cx, |this, _| {
+            assert!(this.runtime.as_ref().unwrap().memory_share() >= super::RESTART_MODS_AT);
+            this.load_recovery = Some(Instant::now() - Duration::from_secs(61));
+        });
+        sample(cx);
+        assert!(fresh.upgrade().is_some(), "a persistently full replacement does not loop");
     }
 
     #[test]
