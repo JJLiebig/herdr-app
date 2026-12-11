@@ -4195,7 +4195,15 @@ impl AppWindow {
         match req {
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
-            Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
+            Request::CloseOverlay { id, owner } => {
+                // A close hook can queue dismissal after its replacement mounted in the same slot.
+                let replaced = owner.is_some_and(|owner| {
+                    self.copies.get(&format!("overlay:{id}")).is_some_and(|copy| copy.id != owner)
+                });
+                if !replaced {
+                    self.close_overlay(&id, window, cx);
+                }
+            }
             Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
             Request::Refresh => self.refresh_mods(cx),

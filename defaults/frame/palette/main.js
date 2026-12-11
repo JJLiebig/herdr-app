@@ -257,7 +257,7 @@ export default class Palette extends View {
     });
   }
 
-  dismiss() {
+  close() {
     closeOverlay(props().overlay);
   }
 
@@ -265,7 +265,7 @@ export default class Palette extends View {
     if (!e) return;
     this.recent = [e.id, ...this.recent.filter((r) => r !== e.id)].slice(0, 20);
     localStorage.setItem("recent", JSON.stringify(this.recent));
-    this.dismiss();
+    this.close();
     if (e.name === "mod.clone" && !e.args.name) {
       openOverlay({ mod: "prompt", kind: "dialog", width: 380, props: {
         title: "Duplicate mod", hint: "Mod to copy; creates <name>-copy",
@@ -387,7 +387,7 @@ export default class Palette extends View {
       .bg(t.popover)
       .on_key_down((e, cx) => {
         const k = e.key;
-        if (k === "escape") return this.dismiss();
+        if (k === "escape") return this.close();
         // Stops at the ends: wrapping jumps out of sight.
         if (k === "down") this.at = Math.min(this.at + 1, rows.length - 1);
         else if (k === "up") this.at = Math.max(this.at - 1, 0);

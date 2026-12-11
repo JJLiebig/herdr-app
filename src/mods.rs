@@ -437,7 +437,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
 pub enum Request {
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
-    CloseOverlay { id: String },
+    CloseOverlay { id: String, owner: Option<u64> },
     /// The OS window's title; `None` restores the default.
     SetWindowTitle(Option<String>),
     /// The app icon's badge (the Dock on macOS); `None` clears it.
@@ -1335,9 +1335,14 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             request(Request::OpenOverlay { id: id.clone(), spec });
             Ok(id.into())
         })
-        .function("closeOverlay", |a| {
-            request(Request::CloseOverlay { id: a.string(0)?.to_owned() });
-            Ok(HostValue::Null)
+        .function("closeOverlay", {
+            let own_overlay = props.get("overlay").and_then(Value::as_str).map(str::to_owned);
+            move |a| {
+                let id = a.string(0)?.to_owned();
+                let owner = (own_overlay.as_deref() == Some(id.as_str())).then_some(copy);
+                request(Request::CloseOverlay { id, owner });
+                Ok(HostValue::Null)
+            }
         })
         .function("notify", |a| {
             let id = new_overlay_id();
