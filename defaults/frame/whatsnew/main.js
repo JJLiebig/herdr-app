@@ -10,8 +10,10 @@ export default class WhatsNew extends View {
     this.notes = props()?.notes ?? [];
     presentUpdateNotes(this.notes.filter(n => n.spotlight).map(n => n.version));
     this.handle = cx.focus_handle();
-    this.handle.focus();
-    cx.timer.after(600, () => this.handle.focus());
+    if (!props()?._preserveTerminalFocus) {
+      this.handle.focus();
+      cx.timer.after(600, () => this.handle.focus());
+    }
   }
 
   done() {

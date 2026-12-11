@@ -4493,7 +4493,15 @@ impl AppWindow {
             focus.focus(window, cx);
         }
         for (slot, inst, fit) in reopen {
-            let copy = self.load(inst, window, cx);
+            let copy = if terminal_focus.is_some() && matches!(inst.name.as_str(), "frame-whatsnew" | "frame-welcome" | "frame-ask") {
+                let mut remount = inst.clone();
+                remount.props["_preserveTerminalFocus"] = json!(true);
+                let mut copy = self.load(remount, window, cx);
+                copy.inst = inst;
+                copy
+            } else {
+                self.load(inst, window, cx)
+            };
             if fit
                 && let Some(root) = &copy.root
             {
@@ -6556,6 +6564,9 @@ export default class Probe extends View {
             let status = this.control(json!({"status": true}), window, cx);
             assert!(status["mod_vm_memory_share"].as_f64().unwrap() >= super::RESTART_MODS_AT);
             assert!(Rc::ptr_eq(&first.upgrade().unwrap(), this.runtime.as_ref().unwrap()));
+            this.open_overlay("release-notes".into(), json!({
+                "kind": "window", "mod": "frame-whatsnew", "width": 500, "height": 400
+            }), window, cx);
             this.open_overlay("terminal-peek".into(), json!({
                 "kind": "dialog",
                 "layout": { "id": "terminal", "type": "block", "content": { "terminal": "t1" } },
@@ -6569,6 +6580,7 @@ export default class Probe extends View {
         let fresh = view.update(cx, |this, _| {
             assert_eq!(this.layout_name, "test");
             assert!(this.copies.values().any(|copy| copy.inst.name == "pressure" && copy.root.is_some()));
+            assert!(this.copies["overlay:release-notes"].root.is_some());
             let fresh = Rc::downgrade(this.runtime.as_ref().unwrap());
             assert!(!first.ptr_eq(&fresh), "the VM is replaced without a file edit");
             fresh
@@ -6580,8 +6592,11 @@ export default class Probe extends View {
         cx.run_until_parked();
         assert!(first.upgrade().is_none(), "the old VM is freed after repaint");
 
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.executor().advance_clock(Duration::from_millis(700));
         cx.run_until_parked();
+        cx.update(|window, _| {
+            assert!(terminal_focus.is_focused(window), "remount timers leave the terminal focused");
+        });
         view.update(cx, |this, _| {
             assert!(this.runtime.as_ref().unwrap().memory_share() >= super::RESTART_MODS_AT);
             this.load_recovery = Some(Instant::now() - Duration::from_secs(61));
