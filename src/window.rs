@@ -4457,6 +4457,11 @@ impl AppWindow {
             }
         };
         tracing::warn!("mod memory was nearly used up; restarting this window's mods");
+        // A replacement may need to render before anything but its terminal can
+        // take focus. Keep the existing terminal or its native search field focused.
+        let terminal_focus = window.focused(cx).filter(|_| {
+            self.terms.values().any(|term| term.view.read(cx).owns_keyboard_focus(window, cx))
+        });
         self.pressure_recovery_armed = false;
         if let Some(events) = &self.file_events {
             fresh.set_source_revision_provider(events.revision_provider());
@@ -4481,8 +4486,10 @@ impl AppWindow {
         self.runtime = Some(fresh);
         // A failure in the fresh VM gets reported, not retried forever.
         self.restarting_mods = true;
-        // The frame takes the keyboard first, as when it opened.
-        if let Some(focus) = self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.focus.clone()) {
+        // When the focused view goes away, the frame takes the keyboard first.
+        if terminal_focus.is_none()
+            && let Some(focus) = self.overlays.iter().rev().find(|o| o.kind.modal_keys()).map(|o| o.focus.clone())
+        {
             focus.focus(window, cx);
         }
         for (slot, inst, fit) in reopen {
@@ -4495,6 +4502,9 @@ impl AppWindow {
             self.copies.insert(slot, copy);
         }
         self.sync(window, cx);
+        if let Some(focus) = terminal_focus {
+            focus.focus(window, cx);
+        }
         self.restarting_mods = false;
         if self.copies.values().any(|c| c.error.is_some()) {
             self.load_recovery = Some(Instant::now());
@@ -6542,12 +6552,18 @@ export default class Probe extends View {
             cx.run_until_parked();
         };
         sample(cx);
-        cx.update(|window, cx| view.update(cx, |this, cx| {
+        let terminal_focus = cx.update(|window, cx| view.update(cx, |this, cx| {
             let status = this.control(json!({"status": true}), window, cx);
             assert!(status["mod_vm_memory_share"].as_f64().unwrap() >= super::RESTART_MODS_AT);
             assert!(Rc::ptr_eq(&first.upgrade().unwrap(), this.runtime.as_ref().unwrap()));
-            this.focus.focus(window, cx);
+            this.open_overlay("terminal-peek".into(), json!({
+                "kind": "dialog",
+                "layout": { "id": "terminal", "type": "block", "content": { "terminal": "t1" } },
+            }), window, cx);
             assert!(!this.runtime.as_ref().unwrap().has_focused_input(window, cx));
+            let term = this.terms.values().find(|term| term.address == "t1").unwrap();
+            assert!(term.focus.is_focused(window));
+            term.focus.clone()
         }));
         sample(cx);
         let fresh = view.update(cx, |this, _| {
@@ -6557,7 +6573,10 @@ export default class Probe extends View {
             assert!(!first.ptr_eq(&fresh), "the VM is replaced without a file edit");
             fresh
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(terminal_focus.is_focused(window), "the terminal keeps the keyboard");
+        });
         cx.run_until_parked();
         assert!(first.upgrade().is_none(), "the old VM is freed after repaint");
 
