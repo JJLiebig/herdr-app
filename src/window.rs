@@ -7,6 +7,7 @@
 use crate::hc::Core;
 mod ask;
 mod floats;
+mod mod_pressure;
 mod movable;
 mod pane_drag;
 mod pane_size;
@@ -302,8 +303,7 @@ struct PendingTerminalChange {
 /// The slot of a terminal shown in a pane in place of its own (`<pane>#swap`).
 const SWAP: &str = "#swap";
 
-/// The share of the script VM's heap ceiling past which a mod edit starts a
-/// new VM instead of reloading into the old one (`files_changed`).
+/// Start a fresh script VM before this share of its heap becomes exhaustion.
 const RESTART_MODS_AT: f64 = 0.75;
 
 /// QuickJS reports allocation failures both as exceptions and as host errors.
@@ -385,6 +385,7 @@ pub struct AppWindow {
     core: Arc<Core>,
     runtime: Option<Rc<ShellRuntime>>,
     restarting_mods: bool,
+    pressure_recovery_armed: bool,
     load_recovery: Option<Instant>,
     failed_loads: HashSet<String>,
     mod_stamps: RefCell<HashMap<String, crate::files::ModStamp>>,
@@ -528,6 +529,7 @@ impl AppWindow {
             core,
             runtime,
             restarting_mods: false,
+            pressure_recovery_armed: true,
             load_recovery: None,
             failed_loads: HashSet::new(),
             mod_stamps: RefCell::new(HashMap::new()),
@@ -4244,6 +4246,7 @@ impl AppWindow {
                     Some(_) => Some("layout".to_owned()),
                     None => self.copies.get(&o.slot).map(|c| c.inst.name.clone()),
                 }).collect::<Vec<_>>(),
+                "mod_vm_memory_share": self.runtime.as_ref().map(|runtime| runtime.memory_share()),
                 "errors": errors,
             });
         }
@@ -4347,6 +4350,7 @@ impl AppWindow {
             self.system_dark = dark;
             self.apply_look(window, cx);
         }
+        self.poll_mod_pressure(window, cx);
     }
 
     /// Files people or agents edited: apply what they change.
@@ -4453,6 +4457,7 @@ impl AppWindow {
             }
         };
         tracing::warn!("mod memory was nearly used up; restarting this window's mods");
+        self.pressure_recovery_armed = false;
         if let Some(events) = &self.file_events {
             fresh.set_source_revision_provider(events.revision_provider());
         }
@@ -6487,6 +6492,83 @@ mod tests {
         assert!(view.update(cx, |this, _| this.runtime.as_ref().unwrap().memory_share()) < super::RESTART_MODS_AT);
         assert_eq!(edit_heavy(&view, 1, 140, cx), (1, vec![]));
         assert!(first.upgrade().is_none(), "the exhausted VM is freed");
+    }
+
+    #[test]
+    fn running_mods_recover_from_pressure_without_interrupting_input() {
+        in_own_process("running_mod_pressure");
+    }
+
+    #[gpui::test]
+    fn running_mod_pressure(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        use std::{rc::Rc, time::{Duration, Instant}};
+        if !running_alone("running_mod_pressure") {
+            return;
+        }
+        cx.update(gpui_base::init);
+        let probe = r#"import { View } from "gpui-kit";
+import { Input, InputState } from "gpui-base";
+import { shared, setShared } from "herdr";
+export default class Probe extends View {
+  init(_props, cx) {
+    this.input = InputState.new();
+    this.input.on("change", () => setShared("probe.input", this.input.value()));
+    if (!shared("probe.filled")) cx.timer.after(1, () => this.input.focus());
+    cx.timer.after(100, () => {
+      this.held = Array.from({ length: 200 }, (_, i) => String(i).padEnd(1 << 20, "x"));
+      setShared("probe.filled", true);
+    });
+  }
+  render() { return Input.new(this.input); }
+}
+"#;
+        let (view, cx) = open_window(cx, "pressure", probe, json!({
+            "id": "probe", "type": "block", "content": { "mod": "pressure" }
+        }));
+        cx.run_until_parked();
+        let first = view.update(cx, |this, _| Rc::downgrade(this.runtime.as_ref().unwrap()));
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("x");
+        assert_eq!(crate::mods::shared("probe.input"), Some(json!("x")));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        let sample = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.update(cx, |this, cx| {
+                this.polls = 9;
+                this.poll(window, cx);
+            }));
+            cx.run_until_parked();
+        };
+        sample(cx);
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let status = this.control(json!({"status": true}), window, cx);
+            assert!(status["mod_vm_memory_share"].as_f64().unwrap() >= super::RESTART_MODS_AT);
+            assert!(Rc::ptr_eq(&first.upgrade().unwrap(), this.runtime.as_ref().unwrap()));
+            this.focus.focus(window, cx);
+            assert!(!this.runtime.as_ref().unwrap().has_focused_input(window, cx));
+        }));
+        sample(cx);
+        let fresh = view.update(cx, |this, _| {
+            assert_eq!(this.layout_name, "test");
+            assert!(this.copies.values().any(|copy| copy.inst.name == "pressure" && copy.root.is_some()));
+            let fresh = Rc::downgrade(this.runtime.as_ref().unwrap());
+            assert!(!first.ptr_eq(&fresh), "the VM is replaced without a file edit");
+            fresh
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        assert!(first.upgrade().is_none(), "the old VM is freed after repaint");
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        view.update(cx, |this, _| {
+            assert!(this.runtime.as_ref().unwrap().memory_share() >= super::RESTART_MODS_AT);
+            this.load_recovery = Some(Instant::now() - Duration::from_secs(61));
+        });
+        sample(cx);
+        assert!(fresh.upgrade().is_some(), "a persistently full replacement does not loop");
     }
 
     #[test]

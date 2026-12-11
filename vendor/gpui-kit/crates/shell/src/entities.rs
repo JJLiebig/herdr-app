@@ -24,7 +24,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use gpui::{App, AppContext as _, Entity, EntityId, FocusHandle, Subscription, Window};
+use gpui::{App, AppContext as _, Entity, EntityId, FocusHandle, Focusable, Subscription, Window};
 use gpui_base::{ScrollbarHandle, VirtualListScrollHandle};
 use gpui_base::dock::{DockArea, DockEvent};
 use gpui_base::input::{
@@ -1232,6 +1232,17 @@ impl EntityStore {
                 Record::Input { state, .. } => Some(state.clone()),
                 _ => None,
             })
+    }
+
+    // HERDR: replacing the VM drops these native editing states.
+    pub(crate) fn has_focused_input(&self, window: &Window, cx: &App) -> bool {
+        self.records.values().any(|stored| match &stored.record {
+            Record::Input { state, .. } => state.read(cx).focus_handle(cx).is_focused(window),
+            Record::Textarea { state, .. } => state.read(cx).focus_handle(cx).is_focused(window),
+            Record::Editor { state, .. } => state.read(cx).focus_handle(cx).is_focused(window),
+            Record::Otp { state, .. } => state.read(cx).focus_handle(cx).is_focused(window),
+            _ => false,
+        })
     }
 
     /// Splits a handle into its entity id, refusing one that names another store.

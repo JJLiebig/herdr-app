@@ -740,6 +740,10 @@ herdr-app status      # what's on screen: layout, focus, overlays, zoom, errors 
 herdr-app commands    # every command and its arguments
 ```
 
+`herdr-app status` reports `mod_vm_memory_share` as a fraction of the window's
+mod heap limit, or `null` if there is no mod VM. Herdr can restart the mods
+near the limit once the mod input loses focus. Terminals and layout stay open.
+
 `herdr-app do` prints what the command made (`{ "space", "tab",
 "terminal" }`, `{ "pane", "terminal" }`) or `{ "error": "..." }` and exits 1.
 
