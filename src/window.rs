@@ -1627,7 +1627,7 @@ impl AppWindow {
         let want: HashMap<String, Instance> = mods_visible.into_iter().collect();
         for (slot, inst) in want {
             if !self.copies.contains_key(&slot) {
-                let copy = self.load(inst, window, cx);
+                let copy = self.load(inst, false, window, cx);
                 if slot.starts_with("float:")
                     && let Some(root) = &copy.root
                 {
@@ -1856,14 +1856,14 @@ impl AppWindow {
         self.folders.get(name).filter(|folder| folder.has_view)
     }
 
-    fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
+    fn load(&self, inst: Instance, preserve_terminal_focus: bool, window: &mut Window, cx: &mut Context<Self>) -> Copy {
         let mut copy = Copy { inst, id: 0, root: None, source: None, _watch: None, error: None };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.view_mod(&copy.inst.name)) else {
             copy.error = Some(format!("no mod folder ~/.config/herdr-app/mods/{}", copy.inst.name));
             return copy;
         };
         copy.source = folder.dir.canonicalize().ok();
-        copy.id = mods::prepare_load(&copy.inst);
+        copy.id = mods::prepare_load(&copy.inst, preserve_terminal_focus);
         self.mod_stamps.borrow_mut().entry(copy.inst.name.clone()).or_insert_with(|| crate::files::mod_stamp(&folder.dir));
         match runtime.try_load(&folder.dir, window, cx) {
             Ok(root) => {
@@ -4056,7 +4056,7 @@ impl AppWindow {
             focus.focus(window, cx);
         }
         if layout.is_none() {
-            let copy = self.load(Instance { name, props }, window, cx);
+            let copy = self.load(Instance { name, props }, false, window, cx);
             // Popups (menus) are as tall as what's in them; `height` is the most.
             if fit
                 && let Some(root) = &copy.root
@@ -4493,15 +4493,7 @@ impl AppWindow {
             focus.focus(window, cx);
         }
         for (slot, inst, fit) in reopen {
-            let copy = if terminal_focus.is_some() && matches!(inst.name.as_str(), "frame-whatsnew" | "frame-welcome" | "frame-ask") {
-                let mut remount = inst.clone();
-                remount.props["_preserveTerminalFocus"] = json!(true);
-                let mut copy = self.load(remount, window, cx);
-                copy.inst = inst;
-                copy
-            } else {
-                self.load(inst, window, cx)
-            };
+            let copy = self.load(inst, terminal_focus.is_some(), window, cx);
             if fit
                 && let Some(root) = &copy.root
             {
@@ -6567,10 +6559,13 @@ export default class Probe extends View {
             this.open_overlay("release-notes".into(), json!({
                 "kind": "window", "mod": "frame-whatsnew", "width": 500, "height": 400
             }), window, cx);
-            this.open_overlay("terminal-peek".into(), json!({
-                "kind": "dialog",
-                "layout": { "id": "terminal", "type": "block", "content": { "terminal": "t1" } },
-            }), window, cx);
+            this.live.insert("t1".into(), json!({"address": "t1"}));
+            for (command, args) in [
+                ("app.help", json!({})), ("app.palette", json!({})), ("terminal.peek", json!({"terminal": "t1"}))
+            ] {
+                let result = this.control(json!({"do": command, "args": args}), window, cx);
+                assert!(result["error"].is_null(), "{result}");
+            }
             assert!(!this.runtime.as_ref().unwrap().has_focused_input(window, cx));
             let term = this.terms.values().find(|term| term.address == "t1").unwrap();
             assert!(term.focus.is_focused(window));
@@ -6581,6 +6576,8 @@ export default class Probe extends View {
             assert_eq!(this.layout_name, "test");
             assert!(this.copies.values().any(|copy| copy.inst.name == "pressure" && copy.root.is_some()));
             assert!(this.copies["overlay:release-notes"].root.is_some());
+            assert!(this.copies["overlay:help"].root.is_some());
+            assert!(this.copies["overlay:palette"].root.is_some());
             let fresh = Rc::downgrade(this.runtime.as_ref().unwrap());
             assert!(!first.ptr_eq(&fresh), "the VM is replaced without a file edit");
             fresh

@@ -26,8 +26,10 @@ export default class Help extends View {
     this.filter = "";
     this.input = InputState.new({ placeholder: "Type to filter…" });
     this.input.on("change", (_e, cx) => { this.filter = this.input.value(); cx.notify(); });
-    this.input.focus();
-    cx.timer.after(600, () => this.input.focus());
+    if (!props()?._preserveTerminalFocus) {
+      this.input.focus();
+      cx.timer.after(600, () => this.input.focus());
+    }
     this.handle = cx.focus_handle();
   }
 

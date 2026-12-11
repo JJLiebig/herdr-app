@@ -44,8 +44,10 @@ export default class Picker extends View {
       cx.notify();
     });
     this.input.on("submit", (_e, cx) => this.go(this.rows().filter(r => r.kind !== "head")[this.at], cx));
-    this.input.focus();
-    cx.timer.after(600, () => this.input.focus());
+    if (!props()?._preserveTerminalFocus) {
+      this.input.focus();
+      cx.timer.after(600, () => this.input.focus());
+    }
     this.at = null;
     this.scroll = 0;
     this.showEarlier = false;
