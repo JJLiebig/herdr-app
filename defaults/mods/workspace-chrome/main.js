@@ -75,8 +75,9 @@ export default class WorkspaceChrome extends View {
         .text_color(dim ? t.dim : t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
         .on_click(action).child(svg(`mods/workspace-chrome/${icon}.svg`).size(14).flex_none())
         .when(!collapsed, el => el.child(label));
+      const { app, mode } = updates();
       const settingsRow = row("settings", "settings", "Settings", false, () => run("app.settings"))
-        .when(Boolean(updates().app.ready), el => el.child(div().size(6).rounded_full().bg(t.accent).when(collapsed, el => el.absolute().top(5).right(6))));
+        .when(Boolean(app.ready || (app.available && !(mode === "auto" && app.downloading))), el => el.child(div().size(6).rounded_full().bg(t.accent).when(collapsed, el => el.absolute().top(5).right(6))));
       const status = this.askShown = this.askStatus();
       const spinner = svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900);
       // As the agents list marks one that needs you.

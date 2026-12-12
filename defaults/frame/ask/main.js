@@ -109,6 +109,14 @@ export default class Ask extends View {
     const footer = find(root, "sidebar-footer");
     if (!footer || sidebar?.hidden || root?.children?.[0] !== sidebar) return { ...mid, x: mid.x + 40, w: w - 80 };
     const wide = sidebar.size?.px ?? 268;
+    if (footer.content?.mod === "sheet-side") {
+      const agents = find(sidebar, "agents");
+      if (agents?.content?.mod !== "sheet-side" || agents.hidden) return { ...mid, x: mid.x + 40, w: w - 80 };
+      // Above the footer and, on the rail, the expand button.
+      const x = wide < 160 ? wide / 2 : wide - 23;
+      const y = height - (footer.size?.px ?? 32) - 14 - (wide < 160 ? 28 : 0);
+      return { x: x - SPINNER / 2, y: y - SPINNER / 2, w: SPINNER, h: SPINNER };
+    }
     // Below the footer's top border: the rail's rows are 21 px from 2 px down
     // (Change anything is its second row), the wide row 28 px from 4 px down.
     const top = height - (footer.size?.px ?? 69) + 1;

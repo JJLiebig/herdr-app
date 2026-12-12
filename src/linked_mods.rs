@@ -1,6 +1,6 @@
 //! Track requested assets for linked-directory invalidation; upstream owns reads.
 use gpui::{AssetSource, SharedString};
-use gpui_shell::AppAssets;
+use herdr_shell::AppAssets;
 use std::{
     borrow::Cow,
     path::PathBuf,

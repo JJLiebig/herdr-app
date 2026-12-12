@@ -22,10 +22,11 @@ function find(root: Element, id: string): Element | undefined {
 }
 
 test.each([
-  ["from local", null, false],
-  ["from remote", "remote", false],
-  ["after an agent check fails", null, true],
-] as const)("cached agents use recovery config %s", async (_scenario, initialMachine, checkFails) => {
+  ["from local", null, false, false],
+  ["in WSL", null, false, true],
+  ["from remote", "remote", false, false],
+  ["after an agent check fails", null, true, false],
+] as const)("cached agents select the local launcher %s", async (_scenario, initialMachine, checkFails, wsl) => {
   const agent = { key: "claude", name: "Claude", installed: !checkFails, run: ["claude"], icon: "claude.svg" };
   let release!: (value: string | null) => void;
   const pending = new Promise<string | null>(resolve => { release = resolve; });
@@ -41,7 +42,7 @@ test.each([
     },
     shared: () => ({ "": [agent], remote: [agent] }), setShared() {},
     run: (...args: any[]) => launches.push(args), openOverlay() {}, closeOverlay() {}, props: () => ({}),
-    window: () => ({ platform: "windows" }), appHome: () => "/home", readTextFile: () => pending,
+    settings: () => ({ wsl: wsl ? "Ubuntu" : undefined }), window: () => ({ platform: "windows" }), appHome: () => "/home", readTextFile: () => pending,
   };
   const Menu = new Function(...Object.keys(values), source.replace(/^import .*;\n/gm, "").replace("export default class NewMenu", "return class NewMenu"))(...Object.values(values));
   const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn: (f: any) => tasks.push(f(cx)) };
@@ -50,6 +51,10 @@ test.each([
   let tree = view.render();
   find(tree, "claude")!.calls.on_click[0]();
   tree.calls.on_key_down[0]({ key: "1", modifiers: {} });
+  if (wsl) {
+    expect(launches.map(([, args]) => args.argv)).toEqual([agent.run, agent.run]);
+    return;
+  }
   expect(launches).toHaveLength(0);
   release("{}"); await Promise.all(tasks);
   tree = view.render();

@@ -47,7 +47,9 @@ impl AppWindow {
     }
 
     fn start_ask(&mut self, argv: Vec<String>, cx: &mut Context<Self>) -> Result<Value, String> {
-        let home = mods::app_dir().to_string_lossy().into_owned();
+        let dir = mods::app_dir();
+        let cwd = crate::wsl::linux_path_if_active(&dir)?;
+        let home = dir.to_string_lossy().into_owned();
         // One at a time: one left from an earlier session ends, unless it was
         // kept as a tab.
         let old: Vec<String> = self.live.iter()
@@ -55,23 +57,28 @@ impl AppWindow {
             .filter(|(_, r)| r.pointer("/labels/herdr.space").and_then(Value::as_str).is_none_or(str::is_empty))
             .map(|(a, _)| a.clone())
             .collect();
-        self.kill_tree(old, cx);
+        self.kill(super::kill_targets(old, &self.model, &self.live, |_| true), cx);
         Self::forget_ask();
         // In the person's shell, as tabs start agents (so their functions and
         // npm's shims run, and on macOS the login profile), but ending with it:
         // the conversation is the agent.
         let sh = shell();
-        let argv = if cfg!(windows) {
+        let guest = crate::wsl::active().is_some();
+        let name = std::path::Path::new(&sh).file_name().and_then(|s| s.to_str());
+        let argv = if cfg!(windows) && !guest {
             vec![sh, "-NoLogo".into(), "-Command".into(), crate::programs::powershell_line(&argv)]
+        } else if guest && !supports_agent_wrapper(name) {
+            // Match the guest PATH used by the installed-agent check.
+            ["/bin/sh".into(), "-c".into(), "\"$@\"".into(), sh].into_iter().chain(argv).collect()
         } else {
-            let script = if std::path::Path::new(&sh).file_name().and_then(|s| s.to_str()) == Some("fish") { "command $argv[2..]" } else { "\"$@\"" };
-            [sh.clone(), if cfg!(target_os = "macos") { "-lic" } else { "-ic" }.into(), script.into(), sh].into_iter().chain(argv).collect()
+            let script = if name == Some("fish") { "command $argv[2..]" } else { "\"$@\"" };
+            [sh.clone(), if cfg!(target_os = "macos") || guest { "-lic" } else { "-ic" }.into(), script.into(), sh].into_iter().chain(argv).collect()
         };
         // As `Core::run`, plus this window's home: the core's own environment
         // may name another (its `herdr-app` calls would change that one), and
         // without keep: a lost agent isn't replaced by a shell.
-        let env = json!({ "TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr", "HERDR_APP_HOME": home });
-        let r = self.core.call("terminal.run", json!({ "argv": argv, "cwd": home, "env": env, "labels": { LABEL: home }, "keep": false }))
+        let env = json!({ "TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr", "HERDR_APP_HOME": cwd });
+        let r = self.core.call("terminal.run", json!({ "argv": argv, "cwd": cwd, "env": env, "labels": { LABEL: home }, "keep": false }))
             .map_err(|e| format!("cannot start a terminal: {e:#}"))?;
         let t = r["address"].as_str().map(str::to_owned).ok_or_else(|| format!("terminal.run returned no address: {r}"))?;
         mods::set_shared(KEY.into(), json!(t));

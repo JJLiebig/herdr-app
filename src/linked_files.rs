@@ -329,9 +329,9 @@ mod tests {
 
     #[gpui::test]
     fn escaping_linked_assets_invalidate_cached_code_while_copies_are_closed(cx: &mut gpui::TestAppContext) {
-        use gpui_shell::{ShellRuntime, plugin::DescriptionSession, policy::Policy, HostModule};
+        use herdr_shell::{ShellRuntime, plugin::DescriptionSession, policy::Policy, HostModule};
         use std::{rc::Rc, cell::Cell};
-        cx.update(gpui_shell::init);
+        cx.update(herdr_shell::init);
         let root = sandbox("escaping-cache");
         let home = root.join("home");
         let module = root.join("external/mod");
