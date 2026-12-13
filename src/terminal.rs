@@ -4760,7 +4760,8 @@ mod tests {
             assert!(terminal.typed_at.replace(None).is_some(), "re-enabling alternate scroll restores arrows");
 
             terminal.grid.borrow_mut().vt.write(b"\x1b[?1007l\x1b[?1049l");
-            terminal.grid.borrow_mut().vt.write(&b"line\r\n".repeat(40));
+            let rows = terminal.grid.borrow().vt.rows;
+            terminal.grid.borrow_mut().vt.write(&b"line\r\n".repeat(rows as usize + 1));
             terminal.scroll(&wheel, window, cx);
             assert!(terminal.scroll_metrics().unwrap().from_bottom > 0);
             assert!(terminal.typed_at.get().is_none());
