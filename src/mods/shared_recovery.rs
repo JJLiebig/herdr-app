@@ -12,8 +12,7 @@ pub(super) fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
                 if let Err(e) = replace(&path.with_added_extension("bak"), &previous, &path, true) {
                     tracing::warn!("cannot back up {}: {e}", path.display());
                 }
-            } else {
-                // Retry preservation on every save if startup recovery ran out of disk space.
+            } else if !already_preserved(&path, &previous) {
                 let aside = crate::window::aside(&path, "corrupt");
                 replace(&aside, &previous, &path, true)?;
                 tracing::warn!("kept damaged shared state in {}", aside.display());
@@ -23,6 +22,19 @@ pub(super) fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     replace(&path, bytes, &path, true)
+}
+
+// A failed replacement can leave the damaged primary beside an already saved copy.
+fn already_preserved(path: &Path, damaged: &[u8]) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let prefix = format!("{name}.corrupt-");
+    let Ok(files) = fs::read_dir(path.parent().unwrap_or(Path::new("."))) else { return false };
+    files.flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with(&prefix)
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && entry.metadata().is_ok_and(|m| m.len() == damaged.len() as u64)
+            && fs::read(entry.path()).is_ok_and(|bytes| bytes == damaged)
+    })
 }
 
 pub(super) fn restore(path: &Path) -> Option<State> {
@@ -67,6 +79,9 @@ mod tests {
             file.file_name().to_string_lossy().starts_with("shared.json.corrupt-")
                 && fs::read(file.path()).unwrap() == zeros
         }));
+        fs::write(&path, zeros).unwrap();
+        save(&path, &previous).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         // A later background save must also preserve a still-corrupt primary.
         fs::write(&path, b"unpreserved").unwrap();
         save(&path, &previous).unwrap();
