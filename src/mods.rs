@@ -644,7 +644,7 @@ impl SharedStore {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(values) => values,
                 Err(error) => {
-                    if let Some(values) = shared_recovery::restore(&path, &bytes) {
+                    if let Some(values) = shared_recovery::restore(&path) {
                         return Self { values, path, writable, writer: None };
                     }
                     let backup = crate::window::aside(&path, "corrupt");

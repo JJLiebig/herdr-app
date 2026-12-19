@@ -12,6 +12,11 @@ pub(super) fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
                 if let Err(e) = replace(&path.with_added_extension("bak"), &previous, &path, true) {
                     tracing::warn!("cannot back up {}: {e}", path.display());
                 }
+            } else {
+                // Retry preservation on every save if startup recovery ran out of disk space.
+                let aside = crate::window::aside(&path, "corrupt");
+                replace(&aside, &previous, &path, true)?;
+                tracing::warn!("kept damaged shared state in {}", aside.display());
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -20,19 +25,15 @@ pub(super) fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace(&path, bytes, &path, true)
 }
 
-pub(super) fn restore(path: &Path, corrupt: &[u8]) -> Option<State> {
+pub(super) fn restore(path: &Path) -> Option<State> {
     let path = resolve_target(path).ok()?;
     let backup = path.with_added_extension("bak");
     let bytes = fs::read(&backup).ok()?;
     let values = serde_json::from_slice(&bytes).ok()?;
-    let aside = crate::window::aside(&path, "corrupt");
-    // Leave the invalid primary in place until the replacement is ready, even across a second crash.
-    if let Err(e) = replace(&aside, corrupt, &path, true)
-        .and_then(|_| replace(&path, &bytes, &path, true))
-    {
+    if let Err(e) = save(&path, &bytes) {
         tracing::warn!("recovered {} in memory only: {e}", path.display());
     } else {
-        tracing::warn!("restored {} from {}; kept damaged file in {}", path.display(), backup.display(), aside.display());
+        tracing::warn!("restored {} from {}", path.display(), backup.display());
     }
     Some(values)
 }
@@ -66,6 +67,13 @@ mod tests {
             file.file_name().to_string_lossy().starts_with("shared.json.corrupt-")
                 && fs::read(file.path()).unwrap() == zeros
         }));
+        // A later background save must also preserve a still-corrupt primary.
+        fs::write(&path, b"unpreserved").unwrap();
+        save(&path, &previous).unwrap();
+        assert!(fs::read_dir(&dir).unwrap().any(|entry| {
+            fs::read(entry.unwrap().path()).unwrap() == b"unpreserved"
+        }));
+        assert_eq!(fs::read(&backup).unwrap(), previous);
         fs::write(&backup, b"[]").unwrap();
         fs::write(&path, zeros).unwrap();
         assert!(SharedStore::load(path).values.is_empty());
