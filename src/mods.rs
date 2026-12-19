@@ -628,6 +628,8 @@ pub fn finish_shared() {
     });
 }
 
+mod shared_recovery;
+
 struct SharedStore {
     values: serde_json::Map<String, Value>,
     path: PathBuf,
@@ -642,6 +644,9 @@ impl SharedStore {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(values) => values,
                 Err(error) => {
+                    if let Some(values) = shared_recovery::restore(&path) {
+                        return Self { values, path, writable, writer: None };
+                    }
                     let backup = crate::window::aside(&path, "corrupt");
                     match std::fs::rename(&path, &backup) {
                         Ok(()) => tracing::warn!("{} is invalid ({error}); kept in {}", path.display(), backup.display()),
@@ -696,7 +701,7 @@ fn shared_writer(path: PathBuf) -> (std::sync::mpsc::Sender<String>, std::thread
             for newer in rx.try_iter() {
                 text = newer;
             }
-            if let Err(error) = crate::persist::write_atomic(&path, text) {
+            if let Err(error) = shared_recovery::save(&path, text.as_bytes()) {
                 tracing::warn!("cannot write {}: {error}", path.display());
             }
         }
@@ -2408,7 +2413,9 @@ mod tests {
         reader.join().unwrap();
         let actual: serde_json::Map<String, Value> = serde_json::from_slice(&std::fs::read(dir.join("shared.json")).unwrap()).unwrap();
         assert_eq!(actual, expected);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(std::fs::read_dir(&dir).unwrap().all(|entry| {
+            matches!(entry.unwrap().file_name().to_str(), Some("shared.json" | "shared.json.bak"))
+        }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

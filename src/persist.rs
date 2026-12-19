@@ -23,7 +23,10 @@ pub(crate) fn resolve_target(path: &Path) -> std::io::Result<PathBuf> {
 
 pub fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> std::io::Result<()> {
     let target = resolve_target(path)?;
-    let path = target.as_path();
+    replace(&target, body.as_ref(), &target, false)
+}
+
+pub(crate) fn replace(path: &Path, body: &[u8], permissions_from: &Path, durable: bool) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -32,12 +35,15 @@ pub fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> std::io::Result<()> 
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         // The replacement keeps the file's permissions: settings.json may be
         // private (0600), and a fresh file would take the umask's (0644).
-        match std::fs::metadata(path) {
+        match std::fs::metadata(permissions_from) {
             Ok(existing) => file.set_permissions(existing.permissions())?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        file.write_all(body.as_ref())?;
+        file.write_all(body)?;
+        if durable {
+            file.sync_all()?;
+        }
         drop(file);
         std::fs::rename(&tmp, path)
     })();
