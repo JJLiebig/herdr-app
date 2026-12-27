@@ -126,6 +126,16 @@ fn record_discovery(previous: &Links, next: &Links, changed: &mut crate::files::
     }
 }
 
+// Windows also reports a directory timestamp change when a child is written.
+// Recursive watches already report the actual file, including generated typings.
+fn directory_write(event: &notify::Result<notify::Event>, covered: impl Fn(&PathBuf) -> bool) -> bool {
+    let Ok(event) = event else { return false };
+    cfg!(windows)
+        && !event.need_rescan()
+        && event.kind == EventKind::Modify(ModifyKind::Any)
+        && matches!(event.paths.as_slice(), [path] if covered(path) && path.symlink_metadata().is_ok_and(|m| m.is_dir()))
+}
+
 /// Owns the OS watcher on a worker thread, so link changes can rebuild watches
 /// without locking inside notify's callback. The receiver owns its lifetime.
 pub fn watch(home: &Path, record: impl Fn(&crate::files::Changed, bool) + Clone + Send + 'static, #[cfg(test)] executor: gpui::BackgroundExecutor) -> Option<async_channel::Receiver<HomeChanges>> {
@@ -142,9 +152,13 @@ pub fn watch(home: &Path, record: impl Fn(&crate::files::Changed, bool) + Clone 
     #[cfg(test)]
     let changes = notifications.clone();
     let base = home.clone();
+    let mods = home.join("mods");
     let home_record = record.clone();
     let mut home_watcher =
         notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if directory_write(&event, |path| path == &mods) {
+                return;
+            }
             let (changed, rescan) = crate::files::changes(&base, &event);
             home_record(&changed, rescan);
             let home_changed = !changed.is_empty();
@@ -174,6 +188,9 @@ pub fn watch(home: &Path, record: impl Fn(&crate::files::Changed, bool) + Clone 
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(_) => continue,
             };
+            if directory_write(&event, |path| watching.contains(&(path.clone(), true))) {
+                continue;
+            }
             let (mut changed, rescan) = linked_changes(&home, &linked, &event);
             // Parent watches catch atomic saves and link retargeting. Only
             // rediscover on structural events; ordinary edits need no walk.
@@ -288,6 +305,20 @@ fn refresh(
 mod tests {
     use super::*;
     use crate::linked_mods::tests::{link, sandbox};
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_write_never_hides_replacements_or_rescans() {
+        let root = sandbox("directory-write");
+        let path = root.join("external/mod");
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone());
+        assert!(directory_write(&Ok(event.clone()), |_| true));
+        assert!(!directory_write(&Ok(event.clone()), |_| false));
+        assert!(!directory_write(&Ok(event.set_flag(notify::event::Flag::Rescan)), |_| true));
+        let replaced = notify::Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(path);
+        assert!(!directory_write(&Ok(replaced), |_| true));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn unattributed_link_events_do_not_manufacture_alias_reloads() {
