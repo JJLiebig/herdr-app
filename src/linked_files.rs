@@ -126,6 +126,16 @@ fn record_discovery(previous: &Links, next: &Links, changed: &mut crate::files::
     }
 }
 
+// Windows also reports a directory timestamp change when a child is written.
+// Recursive watches already report the actual file, including generated typings.
+fn directory_write(event: &notify::Result<notify::Event>, covered: impl Fn(&PathBuf) -> bool) -> bool {
+    let Ok(event) = event else { return false };
+    cfg!(windows)
+        && !event.need_rescan()
+        && event.kind == EventKind::Modify(ModifyKind::Any)
+        && matches!(event.paths.as_slice(), [path] if covered(path) && path.symlink_metadata().is_ok_and(|m| m.is_dir()))
+}
+
 /// Owns the OS watcher on a worker thread, so link changes can rebuild watches
 /// without locking inside notify's callback. The receiver owns its lifetime.
 pub fn watch(home: &Path, record: impl Fn(&crate::files::Changed, bool) + Clone + Send + 'static, #[cfg(test)] executor: gpui::BackgroundExecutor) -> Option<async_channel::Receiver<HomeChanges>> {
@@ -142,9 +152,13 @@ pub fn watch(home: &Path, record: impl Fn(&crate::files::Changed, bool) + Clone 
     #[cfg(test)]
     let changes = notifications.clone();
     let base = home.clone();
+    let mods = home.join("mods");
     let home_record = record.clone();
     let mut home_watcher =
         notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if directory_write(&event, |path| path == &mods) {
+                return;
+            }
             let (changed, rescan) = crate::files::changes(&base, &event);
             home_record(&changed, rescan);
             let home_changed = !changed.is_empty();
@@ -174,6 +188,9 @@ pub fn watch(home: &Path, record: impl Fn(&crate::files::Changed, bool) + Clone 
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(_) => continue,
             };
+            if directory_write(&event, |path| watching.contains(&(path.clone(), true))) {
+                continue;
+            }
             let (mut changed, rescan) = linked_changes(&home, &linked, &event);
             // Parent watches catch atomic saves and link retargeting. Only
             // rediscover on structural events; ordinary edits need no walk.
@@ -289,6 +306,20 @@ mod tests {
     use super::*;
     use crate::linked_mods::tests::{link, sandbox};
 
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_write_never_hides_replacements_or_rescans() {
+        let root = sandbox("directory-write");
+        let path = root.join("external/mod");
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone());
+        assert!(directory_write(&Ok(event.clone()), |_| true));
+        assert!(!directory_write(&Ok(event.clone()), |_| false));
+        assert!(!directory_write(&Ok(event.set_flag(notify::event::Flag::Rescan)), |_| true));
+        let replaced = notify::Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(path);
+        assert!(!directory_write(&Ok(replaced), |_| true));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn unattributed_link_events_do_not_manufacture_alias_reloads() {
         let home = Path::new("/home/probe");
@@ -344,9 +375,7 @@ mod tests {
         let events = crate::files::watch(&home, cx.background_executor.clone()).unwrap();
         let revision = events.revision_provider();
         let canonical = module.canonicalize().unwrap();
-        let before = revision(&canonical).expect("installed external root must have a revision");
-        let ordinary = home.join("mods/plain");
-        let ordinary_before = revision(&ordinary);
+        let ordinary = home.canonicalize().unwrap().join("mods/plain");
         let runtime = ShellRuntime::new_isolated().unwrap();
         runtime.set_source_revision_provider(events.revision_provider());
         let marks = Rc::new(Cell::new(0));
@@ -363,10 +392,14 @@ mod tests {
         };
         assert!(load(cx).contains("evaluation:1"));
         assert!(load(cx).contains("evaluation:1"));
+        let before = revision(&canonical).expect("installed external root must have a revision");
+        let ordinary_before = revision(&ordinary).unwrap();
         std::fs::write(&asset, "second").unwrap();
-        wait(cx, &events.changes, &["mods/one/icon.svg", "mods/two/icon.svg"]);
-        assert!(revision(&canonical).unwrap() > before);
-        assert_eq!(revision(&ordinary), ordinary_before);
+        // Setup can leave an old directory notification queued for both aliases.
+        wait_matching(cx, &events.changes, &["mods/one/icon.svg", "mods/two/icon.svg"], |wanted, path| {
+            wanted == path && revision(&canonical).unwrap() > before
+        });
+        assert_eq!(revision(&ordinary), Some(ordinary_before));
         assert!(load(cx).contains("evaluation:2"));
         assert!(load(cx).contains("evaluation:2"));
         window.update(cx, |_, window, _| window.remove_window()).unwrap();
@@ -377,13 +410,20 @@ mod tests {
     }
 
     fn wait(cx: &mut gpui::TestAppContext, rx: &async_channel::Receiver<HomeChanges>, expected: &[&str]) {
+        wait_matching(cx, rx, expected, |wanted, path| wanted.starts_with(path));
+    }
+
+    fn wait_matching(
+        cx: &mut gpui::TestAppContext, rx: &async_channel::Receiver<HomeChanges>, expected: &[&str],
+        matches: impl Fn(&Path, &Path) -> bool,
+    ) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut remaining: HashSet<PathBuf> = expected.iter().map(PathBuf::from).collect();
         while !remaining.is_empty() {
             cx.executor().advance_clock(std::time::Duration::from_millis(20));
             cx.run_until_parked();
             while let Ok(changes) = rx.try_recv() {
-                remaining.retain(|wanted| !changes.paths.iter().any(|p| wanted.starts_with(p)));
+                remaining.retain(|wanted| !changes.paths.iter().any(|p| matches(wanted, p)));
             }
             assert!(
                 std::time::Instant::now() < deadline,
