@@ -375,9 +375,7 @@ mod tests {
         let events = crate::files::watch(&home, cx.background_executor.clone()).unwrap();
         let revision = events.revision_provider();
         let canonical = module.canonicalize().unwrap();
-        let before = revision(&canonical).expect("installed external root must have a revision");
-        let ordinary = home.join("mods/plain");
-        let ordinary_before = revision(&ordinary);
+        let ordinary = home.canonicalize().unwrap().join("mods/plain");
         let runtime = ShellRuntime::new_isolated().unwrap();
         runtime.set_source_revision_provider(events.revision_provider());
         let marks = Rc::new(Cell::new(0));
@@ -394,10 +392,14 @@ mod tests {
         };
         assert!(load(cx).contains("evaluation:1"));
         assert!(load(cx).contains("evaluation:1"));
+        let before = revision(&canonical).expect("installed external root must have a revision");
+        let ordinary_before = revision(&ordinary).unwrap();
         std::fs::write(&asset, "second").unwrap();
-        wait(cx, &events.changes, &["mods/one/icon.svg", "mods/two/icon.svg"]);
-        assert!(revision(&canonical).unwrap() > before);
-        assert_eq!(revision(&ordinary), ordinary_before);
+        // Setup can leave an old directory notification queued for both aliases.
+        wait_matching(cx, &events.changes, &["mods/one/icon.svg", "mods/two/icon.svg"], |wanted, path| {
+            wanted == path && revision(&canonical).unwrap() > before
+        });
+        assert_eq!(revision(&ordinary), Some(ordinary_before));
         assert!(load(cx).contains("evaluation:2"));
         assert!(load(cx).contains("evaluation:2"));
         window.update(cx, |_, window, _| window.remove_window()).unwrap();
@@ -408,13 +410,20 @@ mod tests {
     }
 
     fn wait(cx: &mut gpui::TestAppContext, rx: &async_channel::Receiver<HomeChanges>, expected: &[&str]) {
+        wait_matching(cx, rx, expected, |wanted, path| wanted.starts_with(path));
+    }
+
+    fn wait_matching(
+        cx: &mut gpui::TestAppContext, rx: &async_channel::Receiver<HomeChanges>, expected: &[&str],
+        matches: impl Fn(&Path, &Path) -> bool,
+    ) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut remaining: HashSet<PathBuf> = expected.iter().map(PathBuf::from).collect();
         while !remaining.is_empty() {
             cx.executor().advance_clock(std::time::Duration::from_millis(20));
             cx.run_until_parked();
             while let Ok(changes) = rx.try_recv() {
-                remaining.retain(|wanted| !changes.paths.iter().any(|p| wanted.starts_with(p)));
+                remaining.retain(|wanted| !changes.paths.iter().any(|p| matches(wanted, p)));
             }
             assert!(
                 std::time::Instant::now() < deadline,
